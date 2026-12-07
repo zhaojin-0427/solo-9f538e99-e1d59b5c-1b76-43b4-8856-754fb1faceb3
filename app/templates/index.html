@@ -1,0 +1,250 @@
+{% extends "base.html" %}
+{% block content %}
+
+{% set slots = snapshot.slots %}
+{% set stats = snapshot.stats %}
+
+<!-- ============ 选法说明 ============ -->
+<section class="panel tie-panel" aria-labelledby="tie-title">
+  <div class="panel-head">
+    <h2 id="tie-title">并列时的排位选法</h2>
+    <p class="panel-desc">先保证“有图的角位尽量多”；若多个排图方案并列最优，按下面选法决定。选择会保存在 SQLite 并立即重排，页面始终注明当前选法。</p>
+  </div>
+  <form method="post" action="{{ url_for('main.ui_tie_break') }}" id="tie-form" class="tie-form">
+    <label class="tie-option {{ 'is-active' if snapshot.tie_break == 'stability' }}">
+      <input type="radio" name="mode" value="stability" {{ 'checked' if snapshot.tie_break == 'stability' }}>
+      <span class="tie-body">
+        <strong>优先少换图</strong>
+        <span>相对上一版排图，被移动/替换的角位最少；同为最少变动时再让总角差更小。适合已人工确认、希望排图稳定的场景。</span>
+      </span>
+    </label>
+    <label class="tie-option {{ 'is-active' if snapshot.tie_break == 'angle' }}">
+      <input type="radio" name="mode" value="angle" {{ 'checked' if snapshot.tie_break == 'angle' }}>
+      <span class="tie-body">
+        <strong>优先减小总角差</strong>
+        <span>在最大覆盖前提下，让所有配对的圆周角差之和最小；总角差相同时再优先少换图。适合追求每一位都对准刻度。</span>
+      </span>
+    </label>
+    <button type="submit" class="btn btn-secondary">应用选法并重排</button>
+  </form>
+  <p class="tie-current" id="tie-current-note">
+    当前选法：<strong>{{ snapshot.tie_break_labels[snapshot.tie_break] }}</strong>
+    <span id="tie-detail">（{{ '以保持上一版排图为主，仅在标定变更或确认变动导致必须调整时移动照片' if snapshot.tie_break == 'stability' else '以总角差最小为首要并列准则' }}）</span>
+  </p>
+</section>
+
+<!-- ============ 统计 ============ -->
+<section class="stats-grid" id="stats-grid" aria-label="排图统计">
+  <div class="stat-chip"><span class="stat-value" id="stat-photos">{{ stats.photo_count }}<small>/{{ snapshot.limits.max_photos }}</small></span><span class="stat-label">已上传照片</span></div>
+  <div class="stat-chip"><span class="stat-value" id="stat-filled">{{ stats.filled }}<small>/{{ snapshot.limits.slot_count }}</small></span><span class="stat-label">已有图角位</span></div>
+  <div class="stat-chip stat-warn"><span class="stat-value" id="stat-missing">{{ stats.missing_count }}</span><span class="stat-label">欠拍角度</span></div>
+  <div class="stat-chip stat-lock"><span class="stat-value" id="stat-confirmed">{{ stats.confirmed_count }}</span><span class="stat-label">已确认锁定</span></div>
+  <div class="stat-chip"><span class="stat-value" id="stat-total-diff">{{ stats.total_diff }}<small>°</small></span><span class="stat-label">当前总角差</span></div>
+  <div class="stat-chip"><span class="stat-value" id="stat-batches">{{ stats.batch_count }}</span><span class="stat-label">批次</span></div>
+</section>
+
+<!-- ============ 上传 + 批次 ============ -->
+<div class="two-col">
+  <section class="panel" aria-labelledby="upload-title">
+    <div class="panel-head">
+      <h2 id="upload-title">上传照片并填写度盘读数</h2>
+      <p class="panel-desc">至多 {{ snapshot.limits.max_photos }} 张（全站总数）。每行一张照片 + 该照片拍摄时的度盘整度读数；批次可选择已有批次或新建并登记标定。</p>
+    </div>
+
+    <form method="post" action="{{ url_for('main.ui_upload') }}" enctype="multipart/form-data" id="upload-form" class="upload-form">
+      <fieldset class="batch-fieldset">
+        <legend>所属批次</legend>
+        <label class="field">
+          <span>选择已有批次</span>
+          <select name="batch_id" id="upload-batch-id">
+            <option value="">— 新建批次（使用下方标定）—</option>
+            {% for b in snapshot.batches %}
+            <option value="{{ b.id }}">{{ b.name }}（正对 {{ b.ref_reading }}° · 读数增大{{ b.direction_label }} · {{ b.photo_count }} 张）</option>
+            {% endfor %}
+          </select>
+        </label>
+        <div class="new-batch-grid" id="new-batch-fields">
+          <label class="field"><span>新批次名称</span>
+            <input type="text" name="new_batch_name" maxlength="60" placeholder="例如：第二批-新夹具" autocomplete="off">
+          </label>
+          <label class="field"><span>正对镜头时读数 R₀（°）</span>
+            <input type="number" name="new_ref_reading" min="0" max="359" step="1" placeholder="0–359 的整数">
+          </label>
+          <label class="field"><span>读数增大时的转向（俯视）</span>
+            <select name="new_direction">
+              <option value="cw">顺时针</option>
+              <option value="ccw">逆时针</option>
+            </select>
+          </label>
+        </div>
+        <p class="field-hint">标定含义：展品正对镜头那一刻度盘读数为 R₀；当度盘读数变大时，转盘相对俯视按所选方向转动。系统据此把每张照片换算到统一角位（0°=正对镜头，顺时针递增）。</p>
+      </fieldset>
+
+      <div class="rows-toolbar">
+        <span class="rows-title">照片行 <em id="row-count">0</em>/{{ snapshot.limits.max_photos }}</span>
+        <div class="rows-buttons">
+          <button type="button" class="btn btn-secondary btn-sm" id="add-row-btn">＋ 添加一行</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="pick-multi-btn">多选文件自动建行</button>
+          <input type="file" id="batch-file-picker" accept="image/*" multiple hidden>
+        </div>
+      </div>
+
+      <div class="photo-rows" id="photo-rows">
+        {% for i in range(3) %}
+        <div class="photo-row" data-row-index="{{ i }}">
+          <div class="row-thumb"><img alt="" hidden></div>
+          <label class="row-file">
+            <input type="file" name="photo_{{ i }}" accept="image/*" class="row-file-input">
+            <span class="row-file-label">选择图片</span>
+          </label>
+          <label class="row-reading">
+            <span>度盘读数(°)</span>
+            <input type="number" name="reading_{{ i }}" step="1" inputmode="numeric" placeholder="整数，如 120">
+          </label>
+          <button type="button" class="row-remove" aria-label="删除此行" title="删除此行">×</button>
+        </div>
+        {% endfor %}
+      </div>
+
+      <div class="form-footer">
+        <button type="submit" class="btn btn-primary">上传并排图</button>
+        <span class="field-hint">支持 JPEG / PNG / GIF / WEBP，单张 ≤ 12MB；提交后自动求解并刷新排图。</span>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel" aria-labelledby="batches-title">
+    <div class="panel-head">
+      <h2 id="batches-title">批次标定（可更正）</h2>
+      <p class="panel-desc">换夹具后可在此更正某批的正对读数或转向。保存后，该批已确认但不再满足 20° 容差的配对会被解除确认，全部排图按最新标定重算；仍合规的确认继续锁定。</p>
+    </div>
+    <div class="batch-list" id="batch-list">
+      {% if not snapshot.batches %}
+      <div class="empty-box">还没有批次。先在左侧上传第一张照片并填写新批次标定。</div>
+      {% endif %}
+      {% for b in snapshot.batches %}
+      <article class="batch-card" data-batch-id="{{ b.id }}">
+        <header class="batch-card-head">
+          <h3>{{ b.name }}</h3>
+          <span class="batch-count">{{ b.photo_count }} 张照片</span>
+        </header>
+        <dl class="batch-calib">
+          <div><dt>正对镜头读数 R₀</dt><dd>{{ b.ref_reading }}°</dd></div>
+          <div><dt>读数增大时转向</dt><dd>{{ b.direction_label }}</dd></div>
+          <div><dt>换算</dt><dd class="formula">α = {% if b.direction == 'cw' %}(读数 − R₀) mod 360{% else %}(R₀ − 读数) mod 360{% endif %}</dd></div>
+        </dl>
+        <form method="post" action="{{ url_for('main.ui_batch_calibration', batch_id=b.id) }}" class="calib-form">
+          <label class="field field-compact"><span>名称</span>
+            <input type="text" name="name" value="{{ b.name }}" maxlength="60">
+          </label>
+          <label class="field field-compact"><span>R₀ (°)</span>
+            <input type="number" name="ref_reading" value="{{ b.ref_reading }}" min="0" max="359" step="1" required>
+          </label>
+          <label class="field field-compact"><span>增大转向</span>
+            <select name="direction">
+              <option value="cw" {{ 'selected' if b.direction == 'cw' }}>顺时针（俯视）</option>
+              <option value="ccw" {{ 'selected' if b.direction == 'ccw' }}>逆时针（俯视）</option>
+            </select>
+          </label>
+          <button type="submit" class="btn btn-secondary btn-sm">更正标定并重排</button>
+        </form>
+      </article>
+      {% endfor %}
+    </div>
+  </section>
+</div>
+
+<!-- ============ 排图结果 ============ -->
+<section class="panel arrangement-panel" aria-labelledby="arr-title">
+  <div class="panel-head panel-head-row">
+    <div>
+      <h2 id="arr-title">环拍排图（0° 起每 30° 一位）</h2>
+      <p class="panel-desc">每张卡片显示该角位的照片、来源批次、原始读数→换算角位与圆周角差。角差 ≤ 10° 为绿色，11–20° 为琥珀色。点“确认配对”可锁定该配对；旧页面的确认提交会被版本与最新标定核对拦截。</p>
+    </div>
+    <div class="legend">
+      <span><i class="dot dot-good"></i>角差 ≤10°</span>
+      <span><i class="dot dot-ok"></i>11–20°</span>
+      <span><i class="dot dot-lock"></i>已确认锁定</span>
+    </div>
+  </div>
+
+  <div class="slot-grid" id="slot-grid">
+    {% for s in slots %}
+    {% include "_slot_card.html" %}
+    {% endfor %}
+  </div>
+</section>
+
+<!-- ============ 欠拍 ============ -->
+<section class="panel missing-panel" aria-labelledby="missing-title">
+  <div class="panel-head">
+    <h2 id="missing-title">欠拍角度（{{ stats.missing_count }}）</h2>
+    <p class="panel-desc">没有任何合规照片可排的角位。提示给出全库中离该角位最近的照片及其角差（即使它已被其它角位占用，也可帮助判断是否需要补拍或修正标定/读数）。</p>
+  </div>
+  <ul class="missing-list" id="missing-list">
+    {% for m in snapshot.missing %}
+    <li class="missing-item">
+      <span class="missing-angle">{{ m.angle }}°</span>
+      {% if m.nearest %}
+        <span class="missing-hint">最近：{{ m.nearest.original_name }}（换算 {{ m.nearest.angle }}°，角差 {{ m.nearest.diff }}°{% if m.nearest.used_slot is not none %}，现排于 {{ m.nearest.used_slot }}°{% endif %}）</span>
+      {% else %}
+        <span class="missing-hint">库中暂无照片</span>
+      {% endif %}
+    </li>
+    {% else %}
+    <li class="missing-ok">✓ 12 个角位均已有合规照片，没有欠拍角度。</li>
+    {% endfor %}
+  </ul>
+</section>
+
+<!-- ============ 照片清单 ============ -->
+<section class="panel" aria-labelledby="photos-title">
+  <div class="panel-head">
+    <h2 id="photos-title">照片清单与读数更正</h2>
+    <p class="panel-desc">更正单张照片读数会按最新标定重算；若其已确认配对因此超出 20°，同样会解除确认并重排。</p>
+  </div>
+  <div class="table-scroll">
+    <table class="photo-table">
+      <thead>
+        <tr>
+          <th>预览</th><th>文件</th><th>批次</th><th>度盘读数</th>
+          <th>换算角位</th><th>当前角位</th><th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="photo-tbody">
+        {% for p in snapshot.photos %}
+        <tr data-photo-id="{{ p.id }}">
+          <td><img class="table-thumb" src="{{ p.thumb_url }}" alt="" loading="lazy"></td>
+          <td class="cell-name" title="{{ p.original_name }}">{{ p.original_name }}</td>
+          <td>{{ p.batch_name }}</td>
+          <td>
+            <form method="post" action="{{ url_for('main.ui_update_reading', photo_id=p.id) }}" class="inline-form js-reading-form">
+              <input type="number" name="reading" value="{{ p.reading }}" step="1" inputmode="numeric" aria-label="{{ p.original_name }} 的度盘读数">
+              <button type="submit" class="btn btn-ghost btn-sm">保存</button>
+            </form>
+          </td>
+          <td>{{ p.angle }}°</td>
+          <td>
+            {% set placed = slots | selectattr('photo.id', 'equalto', p.id) | list %}
+            {% if placed %}
+              {% set s0 = placed[0] %}
+              <span class="slot-tag {{ 'tag-lock' if s0.confirmed else 'tag-auto' }}">{{ s0.angle }}°{% if s0.confirmed %} 🔒{% endif %} · 差 {{ s0.diff }}°</span>
+            {% else %}
+              <span class="slot-tag tag-none">未排位</span>
+            {% endif %}
+          </td>
+          <td>
+            <form method="post" action="{{ url_for('main.ui_delete_photo', photo_id=p.id) }}" class="inline-form js-delete-form" data-confirm="确定删除照片「{{ p.original_name }}」？该操作会删除文件并重新排图。">
+              <button type="submit" class="btn btn-danger-ghost btn-sm">删除</button>
+            </form>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7" class="table-empty">尚无照片。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{% endblock %}

@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# 运行期数据（SQLite、上传照片、缩略图）
+/data/
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# 本地自检临时产物
+/tmp_*
+*.log
+.DS_Store
+
+# 环境变量（含密钥）
+.env

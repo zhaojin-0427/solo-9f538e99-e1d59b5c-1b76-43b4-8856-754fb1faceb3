@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}单件展品 · 环拍排图台{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">◎</span>
+        <div>
+          <h1>单件展品 · 环拍排图台</h1>
+          <p class="subtitle">复用前几批转盘照片 · 12 个固定角位 · 圆周角差 ≤ 20° · 每张照片只用一次</p>
+        </div>
+      </div>
+      <div class="topbar-meta">
+        <span class="version-pill" id="version-pill" title="排图状态版本号；旧页面提交会被拦截">状态 v<span id="version-num">{{ snapshot.version if snapshot else '–' }}</span></span>
+        <a class="link-quiet" href="/healthz" target="_blank" rel="noopener">健康检查</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        <section class="flash-stack" aria-live="polite">
+          {% for category, message in messages %}
+            <div class="flash flash-{{ category }}" role="status">
+              <span class="flash-icon" aria-hidden="true">{{ '✓' if category == 'success' else ('!' if category in ('error','warning') else 'i') }}</span>
+              <span>{{ message }}</span>
+              <button type="button" class="flash-close" aria-label="关闭提示" onclick="this.parentElement.remove()">×</button>
+            </div>
+          {% endfor %}
+        </section>
+      {% endif %}
+    {% endwith %}
+
+    <div id="banner-slot"></div>
+
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="footer">
+    <div class="wrap">
+      <p>数据保存在服务器 SQLite（<code>ring.db</code>）与 <code>data/uploads</code>；Docker Compose 部署时位于持久化卷 <code>/data</code>。</p>
+      <p>排图规则：0° 起每 30° 一个角位（共 12 位）；角差取圆周最短距离且不超过 20°；已确认且仍合规的配对固定，其余照片按“有图角位最多”求解。</p>
+    </div>
+  </footer>
+
+  <script id="snapshot-data" type="application/json">{{ snapshot_json | safe }}</script>
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</body>
+</html>

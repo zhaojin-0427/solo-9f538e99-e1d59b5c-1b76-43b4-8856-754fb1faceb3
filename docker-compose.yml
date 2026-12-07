@@ -1,0 +1,26 @@
+services:
+  ring-arranger:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ring-photo-arranger:latest
+    container_name: ring-photo-arranger
+    ports:
+      - "${HOST_PORT:-8000}:8000"
+    environment:
+      # SQLite 数据库与上传文件都落在持久化卷上
+      DATA_DIR: /data
+      SECRET_KEY: ${SECRET_KEY:-ring-arranger-dev-secret-change-me}
+    volumes:
+      - ring-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).status==200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+
+volumes:
+  ring-data:
+    driver: local

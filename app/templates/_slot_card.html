@@ -1,0 +1,54 @@
+{# 单个角位卡片；被 index.html 服务端渲染引用，app.js 用相同结构重建 #}
+<article class="slot-card {{ 'is-confirmed' if s.confirmed else ('is-empty' if not s.photo else 'is-auto') }}"
+         data-angle="{{ s.angle }}">
+  <header class="slot-head">
+    <span class="slot-angle">{{ s.angle }}°</span>
+    {% if s.confirmed %}
+      <span class="badge badge-lock">
+        <svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path fill="currentColor" d="M8 1a3 3 0 0 0-3 3v2H4a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V7a1 1 0 0 0-1-1h-1V4a3 3 0 0 0-3-3Zm-2 5V4a2 2 0 1 1 4 0v2H6Z"/></svg>
+        已确认
+      </span>
+    {% elif s.photo %}
+      <span class="badge badge-auto">自动排位</span>
+    {% else %}
+      <span class="badge badge-empty">欠拍</span>
+    {% endif %}
+  </header>
+
+  <div class="slot-media">
+    {% if s.photo %}
+      <img src="{{ s.photo.thumb_url }}" alt="{{ s.photo.original_name }}" loading="lazy">
+    {% else %}
+      <div class="slot-placeholder">
+        <svg viewBox="0 0 24 24" width="34" height="34" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" d="M4 7h16v12H4z"/><path fill="none" stroke="currentColor" stroke-width="1.6" d="M4 7l3-3h10l3 3"/><circle cx="12" cy="13" r="3"/></svg>
+        <span>无合规照片</span>
+      </div>
+    {% endif %}
+  </div>
+
+  {% if s.photo %}
+  <div class="slot-info">
+    <p class="photo-name" title="{{ s.photo.original_name }}">{{ s.photo.original_name }}</p>
+    <p class="photo-meta">{{ s.photo.batch_name }} · 读数 {{ s.photo.reading }}° → {{ s.photo.angle }}°</p>
+    <p class="diff diff-{{ 'good' if s.diff <= 10 else 'ok' }}">圆周角差 <strong>{{ s.diff }}°</strong></p>
+  </div>
+  <div class="slot-actions">
+    {% if s.confirmed %}
+    <form method="post" action="{{ url_for('main.ui_unconfirm', slot=s.angle) }}"
+          class="slot-form js-unconfirm-form" data-slot="{{ s.angle }}">
+      <input type="hidden" name="base_version" value="{{ snapshot.version }}">
+      <button type="submit" class="btn btn-ghost btn-sm btn-block">解除确认</button>
+    </form>
+    {% else %}
+    <form method="post" action="{{ url_for('main.ui_confirm', slot=s.angle) }}"
+          class="slot-form js-confirm-form" data-slot="{{ s.angle }}">
+      <input type="hidden" name="base_version" value="{{ snapshot.version }}">
+      <input type="hidden" name="photo_id" value="{{ s.photo.id }}">
+      <button type="submit" class="btn btn-primary btn-sm btn-block">确认此配对</button>
+    </form>
+    {% endif %}
+  </div>
+  {% else %}
+  <div class="slot-actions"><span class="hint-text">该角位待补拍或修正标定</span></div>
+  {% endif %}
+</article>

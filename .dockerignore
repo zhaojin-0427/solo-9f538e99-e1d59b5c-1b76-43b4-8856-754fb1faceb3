@@ -1,0 +1,16 @@
+.git/
+.gitignore
+.dockerignore
+data/
+/tmp_*
+tests/
+*.md
+README.md
+__pycache__/
+**/__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+*.log
+.DS_Store
