@@ -605,6 +605,274 @@ def test_confirm_compliance_guard(suite: Suite) -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+def _sha(data: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_card_verification(suite: Suite) -> None:
+    """卡内原片核对：独立数据集，走真实 /api/verify 路径。"""
+    suite.section("T11 卡内原片核对（本批/别批/未找到/改名/同名异图）")
+    import shutil
+    d = tempfile.mkdtemp(prefix="ring-verify-")
+    try:
+        from app import create_app
+        app = create_app(data_dir=d)
+        ad = FlaskAdapter(app)
+
+        blobs = {
+            "a0": png_bytes((10, 80, 210), 1),
+            "a30": png_bytes((200, 60, 40), 2),
+            "a60": png_bytes((40, 190, 90), 3),
+            "b10": png_bytes((90, 40, 170), 4),
+        }
+        st, payload, _ = ad.upload(
+            "/api/upload",
+            {"batch_id": "", "new_batch_name": "核对批A", "new_ref_reading": "0",
+             "new_direction": "cw", "readings": ["0", "30", "60"]},
+            [("photos", "a-0.png", blobs["a0"]),
+             ("photos", "a-30.png", blobs["a30"]),
+             ("photos", "a-60.png", blobs["a60"])],
+        )
+        suite.check("核对用例：A 批上传 3 张 -> 201", st == 201, str(payload)[:160])
+        st, payload, _ = ad.upload(
+            "/api/upload",
+            {"batch_id": "", "new_batch_name": "核对批B", "new_ref_reading": "0",
+             "new_direction": "cw", "readings": ["10"]},
+            [("photos", "b-10.png", blobs["b10"])],
+        )
+        suite.check("核对用例：B 批上传 1 张 -> 201", st == 201, str(payload)[:160])
+        s = snap(ad)
+        bid_a = next(b["id"] for b in s["batches"] if b["name"] == "核对批A")
+
+        def verify(items, batch_id=None):
+            return ad.post_json("/api/verify", {
+                "batch_id": batch_id if batch_id is not None else bid_a,
+                "items": items,
+            })
+
+        suite.check("GET /verify 页面 200 且含核对表单",
+                    ad.get("/verify")[0] == 200
+                    and b"verify-form" in ad.get("/verify")[2])
+        home = ad.get("/")[2].decode("utf-8")
+        suite.check("批次入口：首页批次卡片带 /verify?batch_id= 链接",
+                    f"/verify?batch_id={bid_a}" in home)
+
+        # 1) 正常：3 张本批已有 + 1 张别批 + 1 张未找到
+        st, payload, _ = verify([
+            {"filename": "a-0.png", "sha256": _sha(blobs["a0"])},
+            {"filename": "a-30.png", "sha256": _sha(blobs["a30"])},
+            {"filename": "a-60.png", "sha256": _sha(blobs["a60"])},
+            {"filename": "b-10.png", "sha256": _sha(blobs["b10"])},
+            {"filename": "ghost.png", "sha256": "0" * 64},
+        ])
+        suite.check("核对 -> 200", st == 200 and payload and payload.get("ok"), str(payload)[:160])
+        res = payload["result"]
+        suite.check("计数：本批3 / 别批1 / 未找到1、未齐全",
+                    res["counts"]["in_batch"] == 3
+                    and res["counts"]["other_batch"] == 1
+                    and res["counts"]["missing"] == 1
+                    and res["complete"] is False
+                    and res["stale"] is False,
+                    json.dumps(res["counts"], ensure_ascii=False))
+        by_name = {i["filename"]: i for i in res["items"]}
+        suite.check("别批照片列出所在批次名",
+                    by_name["b-10.png"]["status"] == "other_batch"
+                    and by_name["b-10.png"]["other_batches"][0]["name"] == "核对批B",
+                    json.dumps(by_name["b-10.png"]["other_batches"], ensure_ascii=False))
+        suite.check("未找到照片状态为 missing",
+                    by_name["ghost.png"]["status"] == "missing")
+
+        # 2) 改名仍能认出：文件名不同、内容一致 -> in_batch + renamed
+        st, payload, _ = verify([
+            {"filename": "renamed-30.png", "sha256": _sha(blobs["a30"])},
+        ])
+        suite.check("改名识别为已核对的别名", st == 200)
+        item = payload["result"]["items"][0]
+        suite.check("改名照片仍判为本批已有且标记 renamed",
+                    item["status"] == "in_batch" and item["renamed"] is True,
+                    json.dumps(item, ensure_ascii=False)[:200])
+
+        # 3) 同名异图：库内有同名 a-0.png 但内容不同；卡上内容命中的是 a-60 的图
+        st, payload, _ = verify([
+            {"filename": "a-0.png", "sha256": _sha(blobs["a60"])},
+        ])
+        suite.check("同名异图请求 200", st == 200)
+        item = payload["result"]["items"][0]
+        suite.check("同名异图被检出并列出冲突记录",
+                    len(item["same_name_conflicts"]) >= 1
+                    and item["same_name_conflicts"][0]["original_name"] == "a-0.png",
+                    json.dumps(item["same_name_conflicts"], ensure_ascii=False))
+        suite.check("同名异图仍按内容命中 a-60（本批已有）",
+                    item["status"] == "in_batch")
+
+        # 3b) 同名异图 + 内容未登记：库内 a-0.png 内容不同，卡上同名却是未登记内容
+        st, payload, _ = verify([
+            {"filename": "a-0.png", "sha256": _sha(b"unregistered-content")},
+        ])
+        item = payload["result"]["items"][0]
+        suite.check("同名但内容未登记 -> 未找到 + 同名异图提示",
+                    item["status"] == "missing"
+                    and len(item["same_name_conflicts"]) >= 1,
+                    json.dumps(item, ensure_ascii=False)[:200])
+
+        # 4) 只有每张在目标批次核对成功才齐全
+        st, payload, _ = verify([
+            {"filename": "a-0.png", "sha256": _sha(blobs["a0"])},
+            {"filename": "a-30.png", "sha256": _sha(blobs["a30"])},
+            {"filename": "a-60.png", "sha256": _sha(blobs["a60"])},
+        ])
+        suite.check("3 张全部本批已有 -> complete=True",
+                    payload["result"]["complete"] is True
+                    and payload["result"]["counts"]["in_batch"] == 3)
+        st, payload, _ = verify([
+            {"filename": "a-0.png", "sha256": _sha(blobs["a0"])},
+            {"filename": "b-10.png", "sha256": _sha(blobs["b10"])},
+        ])
+        suite.check("混入一张别批 -> 不显示齐全（即使别的都命中）",
+                    payload["result"]["complete"] is False)
+
+        # 5) 错批：以 B 批为目标核对 A 批 3 张 -> 全部仅在别批
+        s = snap(ad)
+        bid_b = next(b["id"] for b in s["batches"] if b["name"] == "核对批B")
+        st, payload, _ = verify([
+            {"filename": "a-0.png", "sha256": _sha(blobs["a0"])},
+            {"filename": "a-30.png", "sha256": _sha(blobs["a30"])},
+        ], batch_id=bid_b)
+        suite.check("错批：全部 other_batch 且列出核对批A",
+                    payload["result"]["counts"]["in_batch"] == 0
+                    and payload["result"]["counts"]["other_batch"] == 2
+                    and all(b["name"] == "核对批A"
+                            for i in payload["result"]["items"]
+                            for b in i["other_batches"])
+                    and payload["result"]["complete"] is False)
+
+        # 6) 已登记但原片读不到：磁盘文件被删掉后不能算作已有
+        s = snap(ad)
+        victim = next(p for p in s["photos"] if p["original_name"] == "a-30.png")
+        stored = Path(victim["url"]).name
+        (Path(d) / "uploads" / stored).unlink()
+        st, payload, _ = verify([
+            {"filename": "a-30.png", "sha256": _sha(blobs["a30"])},
+        ])
+        suite.check("原片读不到的登记记录：判为库里未找到",
+                    st == 200 and payload["result"]["items"][0]["status"] == "missing",
+                    json.dumps(payload["result"]["items"][0], ensure_ascii=False)[:240])
+        suite.check("并报告库内读不到记录数",
+                    payload["result"]["library"]["unreadable"] == 1
+                    and payload["result"]["counts"]["unreadable_registered"] == 1)
+        suite.check("读不到时即使其余命中也不齐全",
+                    payload["result"]["complete"] is False)
+        # 同名异图提示也同样不该把读不到的记录当作内容命中
+        st, payload, _ = verify([
+            {"filename": "a-30.png", "sha256": "1" * 64},
+        ])
+        item = payload["result"]["items"][0]
+        suite.check("同名但原片读不到时提示 same_name_unreadable",
+                    len(item["same_name_unreadable"]) >= 1
+                    and item["status"] == "missing",
+                    json.dumps(item, ensure_ascii=False)[:200])
+
+        # 7) 核对中删图 -> 结果标 stale，且被删照片不再算已有
+        s = snap(ad)
+        live = next(p for p in s["photos"] if p["original_name"] == "a-0.png")
+        before_version = s["version"]
+        # 先成功核对一次作为基线
+        st, payload0, _ = verify([
+            {"filename": "a-0.png", "sha256": _sha(blobs["a0"])},
+        ])
+        base_result = payload0["result"]
+        suite.check("删图前基线：a-0 本批已有、非过期",
+                    base_result["items"][0]["status"] == "in_batch"
+                    and base_result["stale"] is False)
+        # 模拟“核对正在读取时另一请求删除了该照片”：
+        # 服务层在哈希后复核当前库，删除后复核即可看到记录消失
+        from app import verification as vmod
+        original_hash = vmod._hash_stored_file
+
+        def hash_with_concurrent_delete(stored_name):
+            digest = original_hash(stored_name)
+            # 第一次读取完成后，模拟另一请求删除照片
+            if stored_name and not hash_with_concurrent_delete.done:
+                hash_with_concurrent_delete.done = True
+                ad.delete(f"/api/photos/{live['id']}")
+            return digest
+        hash_with_concurrent_delete.done = False
+
+        try:
+            with app.app_context():
+                from app.db import connect
+                c = connect(Path(d) / "ring.db")
+                try:
+                    orig = vmod._hash_stored_file
+                    vmod._hash_stored_file = hash_with_concurrent_delete
+                    result = vmod.verify_against_library(c, bid_a, [
+                        {"filename": "a-0.png", "sha256": _sha(blobs["a0"])},
+                    ])
+                finally:
+                    vmod._hash_stored_file = orig
+                    c.close()
+            suite.check("核对中删图：结果被标记过期",
+                        result["stale"] is True
+                        and result["basis_version"] != result["current_version"],
+                        json.dumps({"basis": result["basis_version"],
+                                    "current": result["current_version"]}))
+            suite.check("核对中删图：被删照片不再判为已有",
+                        result["items"][0]["status"] == "missing"
+                        and result["complete"] is False,
+                        json.dumps(result["items"][0], ensure_ascii=False)[:200])
+        finally:
+            vmod._hash_stored_file = original_hash
+
+        # 8) 一键再查：沿用同一批已选（同一批 SHA）重核，删除已生效 -> 仍未找到且不再过期
+        st, payload, _ = verify([
+            {"filename": "a-0.png", "sha256": _sha(blobs["a0"])},
+            {"filename": "a-60.png", "sha256": _sha(blobs["a60"])},
+        ])
+        suite.check("再查：已删照片仍未找到、未删照片本批已有、结果不再过期",
+                    st == 200
+                    and payload["result"]["stale"] is False
+                    and payload["result"]["items"][0]["status"] == "missing"
+                    and payload["result"]["items"][1]["status"] == "in_batch"
+                    and payload["result"]["complete"] is False,
+                    json.dumps(payload["result"]["counts"], ensure_ascii=False))
+
+        # 9) 核对前后上传/删除照常办理：核对期间新增照片后结果过期，再查即计入
+        s = snap(ad)
+        new_blob = png_bytes((31, 120, 65), 5)
+        st, payload, _ = ad.upload(
+            "/api/upload",
+            {"batch_id": str(bid_a), "readings": ["90"]},
+            [("photos", "a-90.png", new_blob)])
+        suite.check("核对页可用期间上传照常 201", st == 201, str(payload)[:120])
+        st, payload, _ = verify([
+            {"filename": "a-90.png", "sha256": _sha(new_blob)},
+        ])
+        suite.check("新上传照片可被核到本批已有",
+                    payload["result"]["items"][0]["status"] == "in_batch"
+                    and payload["result"]["stale"] is False)
+
+        # 10) 参数校验
+        st, payload, _ = verify([])
+        suite.check("空 items -> 400", st == 400 and payload.get("error") == "validation")
+        st, payload, _ = verify([{"filename": "x.png", "sha256": "nothex"}])
+        suite.check("非法 SHA -> 400", st == 400)
+        st, payload, _ = verify([{"filename": "x.png", "sha256": _sha(b"x")}], batch_id=999)
+        suite.check("目标批次不存在 -> 404", st == 404 and payload.get("error") == "not_found")
+        too_many = [{"filename": f"p{i}.png", "sha256": _sha(bytes([i]))} for i in range(25)]
+        st, payload, _ = verify(too_many)
+        suite.check("超过 24 张 -> 400", st == 400)
+        # 起点地址不泄露原片：服务端接口只读不写入库与磁盘
+        s_before = snap(ad)
+        verify([{"filename": "a-60.png", "sha256": _sha(blobs["a60"])}])
+        s_after = snap(ad)
+        suite.check("核对为只读：照片数与版本都不变",
+                    s_after["stats"]["photo_count"] == s_before["stats"]["photo_count"]
+                    and s_after["version"] == s_before["version"])
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def main() -> int:
     live_url = None
     if "--live" in sys.argv:
@@ -634,6 +902,7 @@ def main() -> int:
         ad = FlaskAdapter(app)
         test_end_to_end(suite, ad, data_dir)
         test_confirm_compliance_guard(suite)
+        test_card_verification(suite)
 
     ok = suite.summarize()
     return 0 if ok else 1

@@ -128,6 +128,7 @@
           <h3>{{ b.name }}</h3>
           <span class="batch-count">{{ b.photo_count }} 张照片</span>
         </header>
+        <a class="batch-verify-link" href="{{ url_for('main.verify_page', batch_id=b.id) }}">核对卡内原片 →</a>
         <dl class="batch-calib">
           <div><dt>正对镜头读数 R₀</dt><dd>{{ b.ref_reading }}°</dd></div>
           <div><dt>读数增大时转向</dt><dd>{{ b.direction_label }}</dd></div>

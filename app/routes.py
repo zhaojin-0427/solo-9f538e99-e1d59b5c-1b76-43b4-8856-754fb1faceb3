@@ -17,7 +17,7 @@ from flask import (
 )
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from . import services
+from . import services, verification
 from .db import connect
 from .services import (
     PairNotCompliantError, ServiceError, StaleStateError, ValidationError,
@@ -152,6 +152,32 @@ def index() -> Any:
 @bp.get("/api/state")
 def api_state() -> Any:
     return jsonify({"ok": True, "snapshot": build_snapshot(db())})
+
+
+# ------------------------------------------------------------ 原片核对
+
+@bp.get("/verify")
+def verify_page() -> Any:
+    snapshot = build_snapshot(db())
+    target = request.args.get("batch_id", "")
+    return render_template(
+        "verify.html",
+        snapshot=snapshot,
+        snapshot_json=_snapshot_json(snapshot),
+        target_batch=target,
+    )
+
+
+@bp.post("/api/verify")
+def api_verify() -> Any:
+    data = request.get_json(silent=True) or {}
+    try:
+        result = verification.verify_against_library(
+            db(), data.get("batch_id"), data.get("items")
+        )
+    except ServiceError as exc:
+        return _api_error(exc)
+    return jsonify({"ok": True, "result": result})
 
 
 # ------------------------------------------------------------ 上传

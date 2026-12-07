@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}卡内原片核对 · 环拍排图台{% endblock %}
+{% block content %}
+
+<section class="panel verify-panel" aria-labelledby="verify-title">
+  <div class="panel-head panel-head-row">
+    <div>
+      <h2 id="verify-title">卡内原片核对</h2>
+      <p class="panel-desc">
+        选择目标批次，再从相机卡挑 1–24 张原片。浏览器只在本地计算每张原片的
+        <strong>SHA-256</strong>，提交给服务器的只有<strong>文件名与原片哈希</strong>，原片字节不会上传。
+        服务器逐张读取库内实际存放的原片内容比对，按内容识别（改名也能认出），并提示同名异图。
+      </p>
+    </div>
+    <a class="link-back" href="{{ url_for('main.index') }}">← 返回排图台</a>
+  </div>
+
+  <form id="verify-form" class="verify-form" autocomplete="off">
+    <div class="verify-controls">
+      <label class="field">
+        <span>目标批次</span>
+        <select name="batch_id" id="verify-batch">
+          <option value="">— 选择目标批次 —</option>
+          {% for b in snapshot.batches %}
+          <option value="{{ b.id }}" {{ 'selected' if target_batch == b.id|string }}>{{ b.name }}（{{ b.photo_count }} 张）</option>
+          {% endfor %}
+        </select>
+      </label>
+
+      <div class="field">
+        <span>卡上的原片（1–24 张）</span>
+        <div class="verify-picker">
+          <input type="file" id="verify-file-input" multiple hidden>
+          <button type="button" class="btn btn-secondary" id="verify-pick-btn">选择原片…</button>
+          <span class="field-hint" id="verify-pick-hint">尚未选择。任意原片文件（含 RAW）均可，只按内容指纹比对。</span>
+        </div>
+      </div>
+
+      <div class="verify-actions">
+        <button type="submit" class="btn btn-primary" id="verify-submit" disabled>开始核对</button>
+        <button type="button" class="btn btn-ghost" id="verify-clear" disabled>清空已选</button>
+      </div>
+    </div>
+
+    <div class="verify-selection" id="verify-selection" aria-live="polite"></div>
+
+    <p class="field-hint verify-hash-note" id="verify-hash-note">
+      仅提交文件名与 SHA-256；若浏览器不支持 Web Crypto（如非 HTTPS 的内网地址），请改用
+      <code>localhost</code> 或 HTTPS 访问。
+    </p>
+  </form>
+
+  <div id="verify-stale" class="verify-stale" hidden>
+    <div class="verify-stale-body">
+      <strong>核对依据已变化，本次结果已过期。</strong>
+      <span>核对期间库内发生了上传、删除或标定变动。可沿用下面已选照片一键再查。</span>
+    </div>
+    <button type="button" class="btn btn-secondary" id="verify-again">用已选照片再查一次</button>
+  </div>
+
+  <div id="verify-result" class="verify-result" aria-live="polite"></div>
+</section>
+
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='verify.js') }}" defer></script>
+{% endblock %}

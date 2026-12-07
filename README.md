@@ -15,6 +15,12 @@
   重新核对，任一不过即拒绝（409/422）并回滚，**当前排图原样保留**。
 - 页面展示每个角位的照片、来源批次、原始读数→换算角、角差，
   并列出**欠拍角度**（附全库最近照片提示）。
+- **卡内原片核对页**：选目标批次与相机卡上的 **1–24 张原片**，浏览器只提交
+  **文件名 + 原片 SHA-256**（原片字节不上传）；服务端逐张读取**实际存放的原片内容**
+  比对，标出**本批已有 / 仅在别批（列出批次）/ 库里未找到**，改名仍能认出、
+  同名异图另作提示；**已登记但原片读不到**的记录不能算作已有。
+  核对期间上传/删除照常办理；若核对依据在出结果前有变，结果标为**过期**，
+  可沿用已选照片**一键再查**。只有每张原片在目标批次都核对成功才显示**齐全**。
 - 全部状态存于 **SQLite**（`ring.db`），照片与缩略图落盘；
   提供 **Docker Compose** 一键启动。
 
@@ -101,6 +107,31 @@ DATA_DIR=./data python3 -m gunicorn --workers 1 --threads 8 \
 无 JavaScript 时，所有操作仍可通过页面原生表单（`/ui/*`）完成：
 提交后重定向回首页并用 Flash 提示；旧表单提交同样经过服务端核对。
 
+### 3.1 卡内原片核对（从批次入口进入）
+
+1. 在任一**批次卡片**上点「核对卡内原片 →」，或直接打开 `/verify`；
+   从顶栏「卡内原片核对」也可进入。从批次卡片进入时目标批次已带入。
+2. 在上方确认**目标批次**，点「选择原片…」从相机卡挑 **1–24 张**。
+   浏览器在本地用 Web Crypto 计算每张原片的 **SHA-256**（页面显示就绪状态）。
+3. 点「开始核对」。请求体只有 `batch_id` 与逐张
+   `{filename, sha256}`，**原片字节不上传**；服务器逐张读取库内实际存放的原片
+   文件、计算 SHA-256 后比对。
+4. 每张结果标注：
+   - **本批已有**（目标批次有内容一致的原片；文件名不同会标「改名识别」）；
+   - **仅在别批**（列出所在批次名）；
+   - **库里未找到**（含“已登记但原片读不到”的记录，后者另列在库内读不到清单）；
+   - **同名异图**（库内有同名文件但内容哈希不同，单独提示冲突记录）。
+5. 只有**每一张都在目标批次核对成功**才显示「✓ 齐全」；任一张别批/未找到
+   即为「未齐全」，并给出各类计数。
+6. 核对为只读短查询，期间**上传、删除照常办理**。若在出结果前库内记录有变
+   （`state_version` 改变），结果标为**「结果已过期」**并提示；
+   点「用已选照片再查一次」会复用内存中已算好的 SHA-256 直接重查，
+   无需重新读取相机卡。页面也会在过期时自动沿用同一批已选照片再查一次。
+   核对页内可直接另开排图台标签页做上传/删除，不影响核对进行。
+
+> 说明：在原片文件不变的前提下，`SHA-256` 即内容指纹；按内容命中即视为
+> “同一张原片”。照片的**批次归属**取决于库内登记，改名不会改变归属。
+
 ### 角度换算约定（页面与代码一致）
 
 - 页内角 `α ∈ [0,360)`：**0° = 展品正对镜头**，沿**从上方俯视的顺时针**递增；
@@ -124,11 +155,12 @@ DATA_DIR=./data python3 -m gunicorn --workers 1 --threads 8 \
 │   ├── solver.py        # 最大基数匹配 + 字典序并列选法（最小费用最大流）
 │   ├── imaging.py       # 魔数识别图片、落盘、Pillow 缩略图(含 EXIF 方向)
 │   ├── services.py      # 事务与全部业务规则、旧页核对、快照组装
+│   ├── verification.py  # 卡内原片核对：读实际原片算 SHA-256、按批次归类、过期判定
 │   ├── routes.py        # 页面、/api/* JSON、/ui/* 表单、/media/*、healthz
-│   ├── templates/       # base.html / index.html / _slot_card.html
-│   └── static/          # app.css / app.js（无外部 CDN 依赖）
+│   ├── templates/       # base.html / index.html / _slot_card.html / verify.html
+│   └── static/          # app.css / app.js / verify.js（无外部 CDN 依赖）
 ├── tests/
-│   ├── selftest.py      # 75 项断言的自测（进程内或 --live 真实服务器）
+│   ├── selftest.py      # 107 项断言的自测（进程内或 --live 真实服务器）
 │   └── run_selftest.sh
 ├── wsgi.py              # Gunicorn/Flask 入口
 ├── Dockerfile
@@ -179,12 +211,39 @@ DATA_DIR=./data python3 -m gunicorn --workers 1 --threads 8 \
 API 的 409 响应携带 `snapshot`，前端据此无刷新重渲染并显示置顶提示；
 表单路由则 flash 错误后重定向回首页。
 
+### 卡内原片核对（`app/verification.py`）
+
+一次核对完全不写库、不写盘，可与其他写操作并行：
+
+1. **入参**：`batch_id` + 1–24 项 `{filename, sha256}`（服务端校验 SHA-256 为
+   64 位十六进制，文件名经 `safe_original_name` 清洗）。
+2. **读快照**：记录 `basis_version = meta.state_version`，取目标批次与全部
+   登记照片（含 `stored_name`）。
+3. **逐张哈希实际原片**：打开 `data/uploads/<stored_name>` 分块计算 SHA-256；
+   文件缺失/不可读记为空哈希。**不持有写事务**。
+4. **哈希后复核**：再查一次库内照片集合；若某记录在核对中被删除，或原片此刻
+   已不可读，降级为空哈希 —— 因此“已登记但原片读不到”的记录**不能算作已有**。
+   再读 `current_version`；与 `basis_version` 不同即 `stale=True`（结果过期）。
+5. **归类**（按内容优先）：
+   - 目标批次存在同哈希的可读记录 → `in_batch`；文件名不同 → 标 `renamed`；
+   - 否则其它批次存在同哈希记录 → `other_batch`，列出批次；
+   - 否则 `missing`。
+   - 另外：库内存在**同名但哈希不同**的记录 → `same_name_conflicts`（同名异图）；
+     同名但读不到的记录 → `same_name_unreadable`。
+6. `complete = 全部条目 in_batch 且非 stale`；库内全部读不到的登记记录列在
+   `library.unreadable_records`。
+
+前端（`static/verify.js`）在浏览器本地用 Web Crypto `digest('SHA-256')`
+计算所选文件哈希，只 POST 文件名 + 哈希；过期时「用已选照片再查一次」复用
+内存中的哈希直接重查，不重新读取相机卡。
+
 ### 前端
 
 - 服务端 Jinja 首屏渲染完整排图（禁用 JS 也可用）；
 - `app.js` 内嵌最新快照 JSON，确认/取消/选法/读数/删除/上传均走 `/api/*`，
   成功后用同构渲染函数重建角位网格、欠拍列表与照片表；
 - 上传行支持逐行选图+读数、多选自动建行、缩略图预览、最多 24 行；
+- `verify.js` 负责核对页：本地哈希、提交、结果分类渲染、过期与一键再查；
 - 所有文案/样式/脚本本地提供，无 CDN 与外部字体依赖，适合离线内网部署。
 
 ---
@@ -206,6 +265,8 @@ API 的 409 响应携带 `snapshot`，前端据此无刷新重渲染并显示置
 | `POST /api/tie-break` | `{mode:"stability"\|"angle"}` |
 | `POST /api/slots/<angle>/confirm` | `{base_version, photo_id}` |
 | `POST /api/slots/<angle>/unconfirm` | `{base_version}` |
+| `GET /verify` | 核对页（`?batch_id=N` 可带入目标批次） |
+| `POST /api/verify` | `{batch_id, items:[{filename, sha256}]}`（1–24 项）；返回逐张状态、计数、`stale`、`complete` |
 | `GET /media/uploads/<name>`、`GET /media/thumbs/<name>` | 原图/缩略图 |
 
 `/ui/*` 是等价的普通表单端点（供无 JS 与 curl 表单使用），成功/失败均
@@ -222,6 +283,12 @@ curl -s -X POST http://localhost:8000/api/upload \
 
 # 查看快照
 curl -s http://localhost:8000/api/state | python3 -m json.tool
+
+# 核对卡内原片：只发文件名 + SHA-256（这里用本地 sha256sum 计算）
+curl -s -X POST http://localhost:8000/api/verify \
+  -H 'Content-Type: application/json' \
+  -d '{"batch_id":1,"items":[{"filename":"a.jpg","sha256":"'"$(sha256sum /path/a.jpg | cut -d' ' -f1)"'"}]}' \
+  | python3 -m json.tool
 ```
 
 ---
@@ -236,7 +303,7 @@ curl -s http://localhost:8000/api/state | python3 -m json.tool
 ```bash
 $ python3 tests/selftest.py
 ...
-==== 结果：75 通过，0 失败 ====
+==== 结果：107 通过，0 失败 ====
 ```
 
 覆盖：
@@ -260,6 +327,17 @@ $ python3 tests/selftest.py
   白盒篡改 placements 后服务层合规守卫抛 `PairNotCompliantError` 并回滚；
   无 JS 表单 `/ui/tie-break`、旧版 `/ui/slots/0/confirm` 的重定向+Flash；
   **用同一 DATA_DIR 新建应用模拟重启**，照片数/版本/选法/12 角位持久化。
+- **卡内原片核对（T11，独立数据集）**：
+  A 批 3 张 + B 批 1 张；正常核对 3 本批 / 1 别批 / 1 未找到；别批列出批次名；
+  **改名**（文件名不同、内容一致）仍判本批已有并标 `renamed`；
+  **同名异图**（库内同名文件内容不同）检出冲突记录，同时仍按内容命中；
+  全部本批已有才 `complete=True`，混入一张别批即不齐全；
+  **错批**（以 B 批为目标核对 A 批照片）全部 `other_batch`；
+  磁盘原片被删后“已登记但原片读不到”判为 `missing` 且不齐全、报告读不到记录数；
+  **核对中删图**（在哈希后复核前删掉照片）→ `stale=True` 且被删照片不再算已有；
+  **一键再查**同一批 SHA → 删除已生效、结果不再过期；
+  核对期间上传照常 201 且新照片可被核到；空 items/非法 SHA/批次不存在/超 24 张
+  分别 400/400/404/400；核对为只读（照片数与版本均不变）。
 
 ### 6.2 真实 Gunicorn + HTTP（已执行）
 
@@ -274,9 +352,12 @@ Live 模式经真实网络栈与 Gunicorn（含 multipart、Pillow 缩略图、S
 跳过仅进程内的表单/重启/独立数据集用例（这些已在 6.1 覆盖）。
 访问日志中无 5xx；出现的 400/409 均为用例刻意触发的校验与旧页拒绝。
 
+`GET /` 渲染的批次卡片带「核对卡内原片 →」链接，指向
+`/verify?batch_id=<id>`；`GET /verify` 返回 200 且含核对表单。
+
 ### 6.3 前端 JS 运行时（jsdom，已执行）
 
-- `node --check app/static/app.js` 语法通过。
+- `node --check app/static/app.js`、`node --check app/static/verify.js` 语法通过。
 - 用 jsdom 加载真实服务端渲染页面与真实 `app.js`：首屏 12 张角位卡片、
   24 行照片表、无窗口脚本错误；模拟提交「确认此配对」→
   卡片变为 `is-confirmed`、版本 `11→12`、出现成功提示；
@@ -285,6 +366,14 @@ Live 模式经真实网络栈与 Gunicorn（含 multipart、Pillow 缩略图、S
   旧页面提交 30° 确认 → 收到 409，前端用 v14 快照重渲染并显示
   「旧页面确认被拒绝……当前排图保持不变」置顶条；
   服务器版本仍为 14、已确认角位仍为 `[0, 60]`（`STALE_UI_OK`）。
+- **核对页专项**（真实 Gunicorn + jsdom + 真实 Web Crypto，库内 24 张含大图）：
+  从批次入口 `/verify?batch_id=1` 进入，目标批次已带入；
+  选 4 张卡上原片（含改名、同名异图、未登记），本地 SHA-256 全部就绪；
+  提交请求体**仅含 `filename` 与 `sha256`**；结果渲染 3 本批已有（其中改名识别、
+  同名异图各标出）与 1 未找到，结论「未齐全」；
+  **核对期间删除库内一张** → 结果标为过期并显示再查提示，被删照片判未找到；
+  点「用已选照片再查一次」→ 复用内存哈希再次请求（未重选文件、未读取卡），
+  结果不再过期且已删照片仍未找到（`VERIFY_UI_OK`，17/17 通过）。
 
 ### 6.4 表单与 Compose 校验（已执行）
 
@@ -295,20 +384,25 @@ Live 模式经真实网络栈与 Gunicorn（含 multipart、Pillow 缩略图、S
   服务/卷/健康检查/环境变量正确；`HOST_PORT=18080` 时端口映射渲染为
   `published: "18080" → target: 8000`。
 - `python3 -m py_compile` 对 `app/*.py`、`tests/selftest.py`、`wsgi.py` 全部通过。
+- `docker-compose.yml` 用 js-yaml 解析校验：服务/卷/端口映射/环境变量/健康检查结构正确
+  （本沙箱无 Docker CLI，无法执行 compose 本身，见 6.5）。
 
 ### 6.5 本环境未能执行的部分（如实说明）
 
 - 当前沙箱**没有 Docker 守护进程**（无 `docker`/`docker-compose` 命令、
   无 `/var/run/docker.sock`、无 sudo），因此**未实际执行
-  `docker compose build/up`**。已做的替代验证：Compose 文件经真实 compose
-  二进制 `config` 校验；应用用 `requirements.txt` 中固定的同版本依赖
+  `docker compose build/up`**。已做的替代验证：Compose 文件经 YAML 解析校验；
+  应用用 `requirements.txt` 中固定的同版本依赖
   （Flask 3.1.1 / gunicorn 23.0.0 / Pillow 11.3.0，本机 Python 3.11.2）
   在 Gunicorn 下完成全部 HTTP 与 JS 运行时自测。
   Docker 镜像基础为 `python:3.12-slim`，上述依赖均提供 cp312 wheel，
   但**首次在目标 Docker 环境构建仍建议按第 1 节跑一遍并执行
   `./tests/run_selftest.sh --live http://localhost:8000`**。
-- 未用真实相机原片与真实桌面浏览器人工走查；前端行为由 jsdom 模拟事件验证，
-  视觉细节建议人工过目。
+- 未用真实相机原片（CF/SD 卡）与真实桌面浏览器人工走查；前端行为由 jsdom
+  模拟事件验证，视觉细节建议人工过目。
+- 核对页依赖浏览器 **Web Crypto**（`crypto.subtle.digest`）。在非 HTTPS 的
+  内网地址下部分浏览器会禁用该 API；页面会明确提示改用 `localhost`/HTTPS。
+  服务端 `/api/verify` 本身不依赖浏览器能力（curl 等可直接调用）。
 
 ---
 
@@ -326,5 +420,11 @@ Live 模式经真实网络栈与 Gunicorn（含 multipart、Pillow 缩略图、S
    （浏览器可直接打印页面）；后续可加「导出 12 位清单 + 欠拍补拍单」。
 6. **规模与并发**：面向单展品 ≤24 照片、12 角位的小工具；
    单 Gunicorn worker + SQLite 足够；若要多实例水平扩展需换外部数据库。
-7. 运行期数据目录 `data/` 与 SQLite 文件已在 `.gitignore` 中，
+7. **核对的性能**：每次核对都会分块读取库内全部原片重新算 SHA-256（最多 24 张），
+   不做哈希缓存。当前规模（每张 ≤12MB）实测单次约 0.1s；如未来原片更大或
+   照片更多，可考虑把入库时的内容哈希缓存到数据库（需同步处理文件被外部替换）。
+8. **同名异图的判定口径**：以库内登记的文件名（`original_name`）为准，按
+   大小写不敏感比较；改名核对时若卡上新名恰好与库内另一张同名但内容不同，
+   会同时出现「改名识别」与「同名异图」提示，需人工确认是否放错批次。
+9. 运行期数据目录 `data/` 与 SQLite 文件已在 `.gitignore` 中，
    不会进入版本库；交付代码不含测试产生的照片与数据库。
